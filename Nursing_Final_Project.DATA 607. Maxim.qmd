@@ -1,0 +1,308 @@
+---
+title: "Nursing Workforce and Life Expectancy Across Countries"
+author: "Maxim Arisov"
+format: pptx
+editor: visual
+---
+
+## Introduction
+
+Nurses and midwives play an important role in healthcare. This project explores whether countries with more nurses and midwives per 1,000 people tend to have longer life expectancy.
+
+**Research question:** Do countries with more nurses and midwives per 1,000 people tend to have higher life expectancy?
+
+**Hypothesis:** There is a positive relationship between nursing workforce density and life expectancy.
+
+## Approach
+
+I will import a World Bank CSV file and collect life expectancy data from the World Bank JSON API. I will reshape the nursing data from wide to long format, remove missing values, exclude regional aggregates, and join the datasets by country code and year. I will compare countries in one recent year with sufficient matching data. Finally, I will create graphs and use Pearson correlation and simple linear regression to examine the relationship.
+
+## Load packages
+
+#Install the packages once in the RStudio Console if needed:
+
+```{r}
+#install.packages(c("tidyverse", "jsonlite", "broom", "knitr"))
+```
+
+```{r}
+library(tidyverse)
+library(jsonlite)
+library(broom)
+library(knitr)
+```
+
+## Collect nursing workforce data (CSV)
+
+The World Bank indicator SH.MED.NUMW.P3 measures nurses and midwives per 1,000 people. The first four lines of the standard World Bank CSV export contain metadata or blank lines. I skip them to read the table header.
+
+```{r}
+nursing_file <- "API_SH.MED.NUMW.P3_DS2_en_csv_v2_73524.csv"
+nursing_raw <- read_csv(nursing_file, skip = 4,
+                        show_col_types = FALSE)
+
+dim(nursing_raw)
+
+view(nursing_raw)
+```
+
+## Collect life expectancy data (API)
+
+I use the World Bank API to collect life expectancy data from 2015 to 2023. The indicator `SP.DYN.LE00.IN` represents life expectancy at birth in years. The API does not require an API key and returns data in JSON format. I check the JSON response to understand its structure. The first element contains metadata, while the second element contains the actual life expectancy records. Therefore, I use `life_json[[2]]` to extract the data needed for my analysis.
+
+```{r}
+# World Bank API for life expectancy from 2015 to 2023
+life_url <- "https://api.worldbank.org/v2/country/all/indicator/SP.DYN.LE00.IN?date=2015:2023&format=json&per_page=20000"
+
+# Load saved data or collect data from the API
+if (file.exists("life_json.rds")) {
+  life_json <- readRDS("life_json.rds")
+} else {
+  life_json <- fromJSON(life_url)
+  saveRDS(life_json, "life_json.rds")
+}
+
+length(life_json)
+
+# Extract life expectancy data
+life_raw <- life_json[[2]]
+
+# Preview data
+head(life_raw)
+
+# Check all columns and data types
+str(life_raw)
+```
+
+```{r}
+#clean data
+life_clean <- life_raw %>%
+  transmute(country_code = countryiso3code,
+            year = as.integer(date),
+            life_expectancy = as.numeric(value)) %>%
+  drop_na(life_expectancy)
+
+kable(head(life_clean))
+view(life_clean)
+```
+
+## Clean and transform nursing data
+
+The CSV stores each year in a separate column. I use `pivot_longer()` to create a year column and a nursing workforce column. This is a meaningful transformation from wide to long format.
+
+```{r}
+nursing_clean <- nursing_raw %>%
+  select(`Country Name`, `Country Code`, `2015`:`2023`) %>%
+  rename(country = `Country Name`,
+         country_code = `Country Code`) %>%
+  pivot_longer(
+    cols = `2015`:`2023`,
+    names_to = "year",
+    values_to = "nurses_midwives"
+  ) %>%
+  mutate(
+    year = as.integer(year),
+    nurses_midwives = as.numeric(nurses_midwives)
+  ) %>%
+  drop_na(nurses_midwives)
+
+kable(head(nursing_clean))
+```
+
+## Exclude regional aggregates and join data
+
+Both the nursing workforce and life expectancy datasets may include regional and income groups, such as High Income and European Union. I use the World Bank country API to identify individual countries and economies and exclude these groups to ensure an accurate comparison.
+
+```{r}
+# World Bank country API
+country_url <- "https://api.worldbank.org/v2/country?format=json&per_page=400"
+
+# Load saved data or collect data from the API
+if (file.exists("country_json.rds")) {
+  country_json <- readRDS("country_json.rds")
+} else {
+  country_json <- fromJSON(country_url, flatten = TRUE)
+  saveRDS(country_json, "country_json.rds")
+}
+
+# Check that all records are on one page
+stopifnot(as.numeric(country_json[[1]]$pages) == 1)
+
+# Exclude regional and income groups
+country_codes <- country_json[[2]] %>%
+  filter(region.value != "Aggregates") %>%
+  transmute(country_code = id) %>%
+  distinct()
+
+head(country_codes)
+```
+
+```{r}
+# Combine the two datasets
+combined <- nursing_clean %>%
+  inner_join(life_clean, by = c("country_code", "year")) %>%
+  semi_join(country_codes, by = "country_code") %>%
+  filter(nurses_midwives >= 0, life_expectancy > 0)
+
+# Check for duplicate country-year records
+anyDuplicated(combined[c("country_code", "year")])
+
+# Count countries by year
+coverage <- combined %>%
+  group_by(year) %>%
+  summarise(countries = n()) %>%
+  arrange(desc(year))
+
+view(coverage)
+```
+
+## Select the analysis year
+
+I select the most recent year with at least 50 countries that have both nursing workforce and life expectancy data. Using one year avoids counting the same country multiple times. I choose 50 countries as a practical minimum to have enough data for comparison, rather than selecting a year based on the correlation results.
+
+**Note:** 50 is a practical choice, not a statistical requirement.
+
+```{r}
+# Find years with at least 50 countries
+eligible <- coverage %>%
+  filter(countries >= 50)
+
+# Check that at least one year qualifies
+stopifnot(nrow(eligible) > 0)
+
+# Select the most recent year
+analysis_year <- max(eligible$year)
+
+# Keep data for the selected year
+analysis_data <- combined %>%
+  filter(year == analysis_year)
+
+# Display the results
+analysis_year
+nrow(analysis_data)
+head(analysis_data)
+```
+
+## Descriptive statistics
+
+```{r}
+summary_table <- analysis_data %>%
+  summarise(countries = n(),
+            mean_nurses_midwives = mean(nurses_midwives),
+            median_nurses_midwives = median(nurses_midwives),
+            mean_life_expectancy = mean(life_expectancy),
+            median_life_expectancy = median(life_expectancy))
+kable(summary_table, digits = 2)
+```
+
+## Visualization
+
+Each point represents a country or economy. The regression line shows the overall relationship between the number of nurses and midwives per 1,000 people and life expectancy.
+
+```{r}
+ggplot(analysis_data, aes(x = nurses_midwives, y = life_expectancy)) +
+  geom_point(color = "steelblue") +
+  geom_smooth(method = "lm", color = "darkred") +
+  labs(
+    title = "Nursing Workforce and Life Expectancy",
+    x = "Nurses and midwives per 1,000 people",
+    y = "Life expectancy at birth (years)"
+  ) +
+  theme_minimal()
+```
+
+The next graph shows the top 10 countries or economies with the highest number of nurses and midwives per 1,000 people in the selected dataset.
+
+```{r}
+# Select the top 10 countries
+top_countries <- analysis_data %>%
+  arrange(desc(nurses_midwives)) %>%
+  head(10)
+
+# Create a bar chart
+ggplot(top_countries, aes(x = reorder(country, nurses_midwives),
+                          y = nurses_midwives)) +
+  geom_col(fill = "steelblue") +
+  coord_flip() +
+  labs(
+    title = "Top 10 Countries by Nursing Workforce Density",
+    x = "Country or economy",
+    y = "Nurses and midwives per 1,000 people"
+  ) +
+  theme_minimal()
+```
+
+## Statistical analysis: Pearson correlation
+
+Pearson correlation measures the direction and strength of a linear relationship. A positive value indicates that the two variables tend to increase together. I use a two-sided test of zero correlation at the 0.05 significance level.
+
+```{r}
+cor_result <- cor.test(analysis_data$nurses_midwives,
+                       analysis_data$life_expectancy,
+                       method = "pearson")
+cor_result
+```
+
+The Pearson correlation is 0.68, showing a strong positive relationship. The p-value is less than 0.05, meaning the result is statistically significant. Countries with more nurses and midwives per 1,000 people tend to have higher life expectancy. This supports my hypothesis. However, it does not prove causation because other factors, such as income, healthcare access, and living conditions, may also affect life expectancy.
+
+## Simple linear regression and new technique
+
+I use `lm()` to estimate how life expectancy differs with nursing workforce density. My new technique is the `broom` package. Its `tidy()` function converts model coefficients into a readable table, and `glance()` summarizes model fit.
+
+```{r}
+model <- lm(life_expectancy ~ nurses_midwives, data = analysis_data)
+model_results <- broom::tidy(model, conf.int = TRUE)
+kable(model_results, digits = 4)
+
+model_fit <- broom::glance(model)
+kable(model_fit %>% select(r.squared, adj.r.squared, nobs), digits = 4)
+```
+
+The linear regression results show a positive relationship between nursing workforce density and life expectancy. One additional nurse or midwife per 1,000 people is associated with approximately 1.22 years higher life expectancy. The R-squared value is 0.46, meaning the model explains about 46% of the variation in life expectancy. These results support my hypothesis, but they do not prove causation.
+
+I also check the residual plot for possible nonlinearity and unequal variance. The statistical tests assume independent observations; countries may share regional influences, so the p-values should be interpreted cautiously.
+
+```{r}
+plot(model, which = 1)
+```
+
+The red line is slightly curved, suggesting possible nonlinearity. The points have a wider spread on the left, suggesting possible unequal variance. Some observations have large residuals. This suggests that the linear regression model may not fully explain the relationship. Therefore, the result should be interpreted with cautions.
+
+## Results and conclusion
+
+```{r}
+r <- unname(cor_result$estimate)
+p <- cor_result$p.value
+slope <- unname(coef(model)["nurses_midwives"])
+direction <- ifelse(r > 0, "positive", ifelse(r < 0, "negative", "zero"))
+supported <- ifelse(r > 0 & p < 0.05, "supports", "does not clearly support")
+r
+p
+slope
+direction
+supported
+```
+
+The analysis included 75 countries or economies with both nursing workforce and life expectancy data. The Pearson correlation was 0.678, showing a strong positive relationship. The p-value was less than 0.05, meaning the result was statistically significant.
+
+The linear regression results showed that one additional nurse or midwife per 1,000 people was associated with approximately 1.22 years higher life expectancy. The model explained about 45.9% of the variation in life expectancy.
+
+These results support my hypothesis that countries with more nurses and midwives per 1,000 people tend to have higher life expectancy. However, correlation does not prove causation. Other factors, such as income, healthcare access, education, and public health, may also affect life expectancy. Missing data and differences in data reporting may affect the results. Therefore, the findings only represent the countries included in this analysis.
+
+## Reproducibility
+
+```{r}
+write_csv(analysis_data, "nursing_life_expectancy_clean.csv")
+saveRDS(life_json, "life_json.rds")
+saveRDS(country_json, "country_json.rds")
+```
+
+To ensure reproducibility, I save the cleaned dataset as a CSV file and the World Bank API data as RDS files. Since API data may change over time, these saved files allow me to use the same data in future analyses. To reproduce this report, keep the original nursing CSV, the two RDS files, and the Quarto file in the same folder and install the required R packages.
+
+## References
+
+- World Bank. (2026). Nurses and midwives (per 1,000 people). Retrieved from <https://data.worldbank.org/indicator/SH.MED.NUMW.P3>
+- World Bank.(2026) Live expectancy at birth, total (years). Retrieved from <https://data.worldbank.org/indicator/SP.DYN.LE00.IN>
+- World Bank.(2026). Indicators API documentation. Retrieved from <https://datahelpdesk.worldbank.org/knowledgebase/topics/125589-developer-information>
+- Broom (20260. Broom package documentation. Retrieved from <https://broom.tidymodels.org/>
+- Google Deep Mind. (2026). Gemini 3 Flash \[Large language model\]. \[[https://gemini.google.com.%5D(https://gemini.google.com/](https://gemini.google.com.%5D(https://gemini.google.com/)%7B.uri%7D) Accessed December 13th, 2026.\]
